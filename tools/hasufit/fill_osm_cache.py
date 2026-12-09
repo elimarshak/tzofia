@@ -1,11 +1,12 @@
 # 'חשופית': fill each point's saved OpenStreetMap answers (POINT.osm.json) with every question fetch_point.py asks,
 # so the weekly run never has to reach Overpass (a refusing Overpass made ramiya fail on 22.11.2026).
-#   python fill_osm_cache.py tools/hasufit/points
+#   python fill_osm_cache.py tools/hasufit/points   (runs on GitHub: .github/workflows/hasufit-osm-cache.yml)
 # The questions are built exactly as in fetch_point.py; answers already saved are kept as they are.
 import json, sys, os, math, time, urllib.request, urllib.parse
 
-MIRRORS = ["https://overpass-api.de/api/interpreter", "https://overpass.private.coffee/api/interpreter",
-           "https://maps.mail.ru/osm/tools/overpass/api/interpreter"]
+MIRRORS = ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter",
+           "https://overpass.private.coffee/api/interpreter", "https://maps.mail.ru/osm/tools/overpass/api/interpreter"]
+KEEP = ("name", "name:he", "name:en", "name:ar", "place", "population", "wikidata")
 
 def ask(q):
     for attempt, wait in enumerate((0, 20, 40, 60, 90, 120)):
@@ -61,6 +62,11 @@ for f in sorted(os.listdir(folder)):
     qlon = lon0 + de / (111320 * math.cos(math.radians(lat0)))
     OV_HALF = P.get("wide_half_m", 20000)
     dlat, dlon = OV_HALF / 110574, OV_HALF / (111320 * math.cos(math.radians(qlat)))
-    pl = get(f'node["place"~"^(city|town|village)$"]({qlat-dlat},{qlon-dlon},{qlat+dlat},{qlon+dlon});out;')
+    q = f'node["place"~"^(city|town|village)$"]({qlat-dlat},{qlon-dlon},{qlat+dlat},{qlon+dlon});out;'
+    if q not in cache:   # the corner-square places: keep only what fetch_point.py and render.py use, ids kept
+        cache[q] = [{"type": e["type"], "id": e["id"], "lat": e["lat"], "lon": e["lon"],
+                     "tags": {k: e["tags"][k] for k in KEEP if k in e["tags"]}} for e in ask(q)]
+        added += 1
+    pl = cache[q]
     json.dump(cache, open(cache_path, "w"), ensure_ascii=False)
     print(f[:-5], "questions saved", len(cache), "new", added, "places in the corner square", len(pl), flush=True)

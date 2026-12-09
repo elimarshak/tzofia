@@ -1,0 +1,27 @@
+name: hasufit-osm-cache
+# 'חשופית': save every OpenStreetMap answer a point needs next to the point (tools/hasufit/points/POINT.osm.json),
+# so the weekly run does not depend on Overpass answering. Run it by hand after adding or moving a point.
+on:
+  workflow_dispatch:
+  push:
+    branches: [hasufit-osm-cache]
+    paths: ['tools/hasufit/fill_osm_cache.py', '.github/workflows/hasufit-osm-cache.yml']
+permissions:
+  contents: write
+jobs:
+  fill:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: Fill the saved answers
+        run: |
+          for try in 1 2 3; do python tools/hasufit/fill_osm_cache.py tools/hasufit/points && break; sleep 120; done
+      - name: Save them on this branch
+        run: |
+          git add tools/hasufit/points/*.osm.json
+          git diff --cached --quiet && { echo "nothing new"; exit 0; }
+          git -c user.name="tzofia-build" -c user.email="noreply@github.com" commit -q -m "hasufit: OpenStreetMap answers saved with every point"
+          git push origin HEAD:${{ github.ref_name }}
