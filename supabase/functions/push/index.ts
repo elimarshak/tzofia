@@ -4,6 +4,9 @@
 //   POST { action: 'subscribe', sub, topics, lang }   -> saves the subscription and sends a confirmation alert
 //   POST { action: 'unsubscribe', endpoint }          -> removes the subscription
 //   POST { action: 'dispatch' }                       -> sends the alerts waiting in ingest.push_queue
+//   POST { action: 'watch', sub, hex, flight, lang }  -> one phone asks for an alert when this aircraft reaches Israel's coast
+//   POST { action: 'unwatch', endpoint, hex }         -> cancels that request
+//   POST { action: 'watch_send' }                     -> sends the coast alerts that ingest.watch_tick() found (0024_coast_watch.sql)
 // The key pair is created here on first use and kept in a private table; it never leaves the server except for
 // the public half. Subscriptions are accepted only for the browsers' own push services.
 import postgres from "npm:postgres@3.4.5";
@@ -19,6 +22,25 @@ const TEXT = {
   he: { title: "OPENEYE: ההתרעות הופעלו", body: "מעכשיו תגיע לכאן התרעה כשהשמיים מעל אחת המדינות באזור מתרוקנים." },
   en: { title: "OPENEYE: alerts are on", body: "From now on, an alert will arrive here when the skies over a country in the region empty out." },
 };
+
+// coast alerts: the aircraft's callsign goes on its own line, after the sentence
+const COAST = {
+  he: { onTitle: "ההתרעה על המטוס הופעלה", onBody: "תגיע לכאן התרעה כשהמטוס יגיע מהים לקו החוף של ישראל.",
+        title: "המטוס הגיע לקו החוף של ישראל", body: (hm: string) => `המטוס חצה את קו החוף בשעה ${hm} ונמצא עכשיו מעל היבשה.` },
+  en: { onTitle: "Aircraft alert is on", onBody: "An alert will arrive here when the aircraft reaches Israel's coastline from the sea.",
+        title: "The aircraft reached Israel's coastline", body: (hm: string) => `The aircraft crossed the coastline at ${hm} and is now over land.` },
+};
+const hmIL = (d: Date) => new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Jerusalem", hour: "2-digit", minute: "2-digit" }).format(d);
+const withFlight = (text: string, flight?: string | null) => (flight ? `${text}\n${flight}` : text);
+
+// a subscription is accepted only for the browsers' own push services
+function readSub(s: any) {
+  const endpoint = String(s?.endpoint ?? ""), p256dh = String(s?.keys?.p256dh ?? ""), auth = String(s?.keys?.auth ?? "");
+  let host = "";
+  try { const u = new URL(endpoint); if (u.protocol === "https:") host = u.hostname; } catch { /* not a URL */ }
+  if (!host || !PUSH_HOSTS.some((r) => r.test(host)) || endpoint.length > 1000 || !p256dh || p256dh.length > 200 || !auth || auth.length > 100) return null;
+  return { endpoint, p256dh, auth };
+}
 
 function headers(req: Request) {
   const o = req.headers.get("origin") ?? "";
@@ -38,6 +60,7 @@ async function keys() {
 
 // a tap on an alert opens the site on the item it is about ('skies-CY' opens the emptying-skies card of Cyprus)
 const linkOf = (tag?: string) => (tag && tag.startsWith("skies-") ? `${SITE}#skyc-${tag.slice(6)}` : SITE);
+const acLink = (hex: string) => `${SITE}#ac-${hex}`;
 
 type Sub = { endpoint: string; p256dh: string; auth: string };
 async function send(s: Sub, payload: unknown, k: { public_key: string; private_key: string }) {
@@ -71,17 +94,49 @@ Deno.serve(async (req) => {
     }
     const b = await req.json().catch(() => ({}));
     if (b.action === "subscribe") {
-      const s = b.sub ?? {}, endpoint = String(s.endpoint ?? ""), p256dh = String(s.keys?.p256dh ?? ""), auth = String(s.keys?.auth ?? "");
-      let host = "";
-      try { const u = new URL(endpoint); if (u.protocol === "https:") host = u.hostname; } catch { /* not a URL */ }
-      if (!host || !PUSH_HOSTS.some((r) => r.test(host)) || endpoint.length > 1000 || !p256dh || p256dh.length > 200 || !auth || auth.length > 100)
-        return reply({ error: "bad subscription" }, 400);
+      const sb = readSub(b.sub);
+      if (!sb) return reply({ error: "bad subscription" }, 400);
+      const { endpoint, p256dh, auth } = sb;
       const topics = (Array.isArray(b.topics) ? b.topics : []).filter((x: unknown) => TOPICS.includes(String(x)));
       const lang = b.lang === "en" ? "en" : "he";
       await sql`insert into ingest.push_subs (endpoint, p256dh, auth, topics, lang) values (${endpoint}, ${p256dh}, ${auth}, ${topics}, ${lang})
                 on conflict (endpoint) do update set p256dh = excluded.p256dh, auth = excluded.auth, topics = excluded.topics, lang = excluded.lang`;
       const ok = await send({ endpoint, p256dh, auth }, { ...TEXT[lang], url: SITE, tag: "welcome" }, k);
       return reply({ ok: true, confirmed: ok });
+    }
+    if (b.action === "watch") {
+      const sb = readSub(b.sub), hex = String(b.hex ?? "").toLowerCase();
+      if (!sb || !/^~?[0-9a-f]{6}$/.test(hex)) return reply({ error: "bad request" }, 400);
+      const lang = b.lang === "en" ? "en" : "he";
+      const [a] = await sql`select flight, lat, lon, on_ground from public.aircraft_live where hex = ${hex}`;
+      if (!a || a.lat == null || a.lon == null) return reply({ state: "unknown" });
+      const [{ place }] = await sql`select ingest.coast_place(${a.lon}::float8, ${a.lat}::float8) as place`;
+      if (a.on_ground || place === "israel") return reply({ state: "over_land" });
+      const flight = (String(b.flight ?? a.flight ?? "").trim().slice(0, 12)) || null;
+      // a phone that asks only for aircraft alerts is kept without any general alert topic
+      await sql`insert into ingest.push_subs (endpoint, p256dh, auth, lang) values (${sb.endpoint}, ${sb.p256dh}, ${sb.auth}, ${lang})
+                on conflict (endpoint) do update set p256dh = excluded.p256dh, auth = excluded.auth, lang = excluded.lang`;
+      await sql`insert into ingest.push_watch (endpoint, hex, flight, lang, at_sea) values (${sb.endpoint}, ${hex}, ${flight}, ${lang}, ${place === "sea"})
+                on conflict (endpoint, hex) do update set flight = excluded.flight, lang = excluded.lang, at_sea = excluded.at_sea,
+                  created_at = now(), fired_at = null, sent_at = null`;
+      const T = COAST[lang];
+      const ok = await send(sb, { title: T.onTitle, body: withFlight(T.onBody, flight), url: acLink(hex), tag: `coast-on-${hex}` }, k);
+      return reply({ state: "watching", confirmed: ok });
+    }
+    if (b.action === "unwatch") {
+      await sql`delete from ingest.push_watch where endpoint = ${String(b.endpoint ?? "")} and hex = ${String(b.hex ?? "").toLowerCase()}`;
+      return reply({ ok: true });
+    }
+    if (b.action === "watch_send") {
+      const due = await sql`select w.endpoint, w.hex, w.flight, w.lang, w.fired_at, s.p256dh, s.auth from ingest.push_watch w
+                            join ingest.push_subs s using (endpoint) where w.fired_at is not null and w.sent_at is null`;
+      let n = 0;
+      for (const w of due) {
+        const T = COAST[w.lang === "en" ? "en" : "he"];
+        if (await send(w as unknown as Sub, { title: T.title, body: withFlight(T.body(hmIL(new Date(w.fired_at))), w.flight), url: acLink(w.hex), tag: `coast-${w.hex}` }, k)) n++;
+        await sql`update ingest.push_watch set sent_at = now() where endpoint = ${w.endpoint} and hex = ${w.hex}`;
+      }
+      return reply({ alerts: due.length, delivered: n });
     }
     if (b.action === "unsubscribe") {
       await sql`delete from ingest.push_subs where endpoint = ${String(b.endpoint ?? "")}`;

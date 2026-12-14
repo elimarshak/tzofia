@@ -1635,10 +1635,16 @@ function viewBrief(v) {
 // The actions under a selected item: full details (on the short card), following the aircraft, and a link to share.
 function actionRow(v, first) {
   const L = t(), following = v.name === 'ac' && S.follow === v.hex;
-  return h('div', { class: 'acts' }, first,
+  const a = v.name === 'ac' ? findAc(v.hex) : null;
+  // the coast alert is offered for an aircraft in the air whose position we know
+  const coast = a && !a.on_ground && a.lat != null && a.lon != null, coastOn = coast && coastList().includes(a.hex);
+  const msg = a && S.coastMsg && S.coastMsg.hex === a.hex ? S.coastMsg.text : null;
+  return [h('div', { class: 'acts' }, first,
     v.name === 'ac' ? h('button', { class: 'back more', type: 'button', 'aria-pressed': String(following),
       on: { click: () => { S.follow = following ? null : v.hex; if (S.follow) track('follow'); render(); followTick(); } } }, following ? L.followStop : L.follow) : null,
-    h('button', { class: 'back more', type: 'button', on: { click: copyLink } }, L.copyLink));
+    coast ? h('button', { class: 'back more', type: 'button', 'aria-pressed': String(coastOn), on: { click: () => coastToggle(a) } }, coastOn ? L.coastOff : L.coastOn) : null,
+    h('button', { class: 'back more', type: 'button', on: { click: copyLink } }, L.copyLink)),
+  msg ? h('p', { class: 'note' }, msg) : null];
 }
 
 /* ---------- chrome: language, theme, layers ---------- */
@@ -1739,15 +1745,21 @@ async function pushSub() {
   const reg = await navigator.serviceWorker.getRegistration();
   return reg ? reg.pushManager.getSubscription() : null;
 }
-async function pushOn() {
-  const L = t();
-  if (!pushOk()) { pushNote(isIOS() ? L.pushIOS : L.pushNo); return false; }
+// asks the browser for permission and returns this phone's subscription, or a reason ('ios', 'no', 'denied') it has none
+async function pushSubscribe() {
+  if (!pushOk()) return isIOS() ? 'ios' : 'no';
   const perm = await Notification.requestPermission();
-  if (perm !== 'granted') { pushNote(L.pushDenied); return false; }
+  if (perm !== 'granted') return 'denied';
   const reg = await navigator.serviceWorker.register('sw.js');
   await navigator.serviceWorker.ready;
   const { key } = await (await fetch(PUSH_URL, { credentials: 'omit' })).json();
-  const sub = (await reg.pushManager.getSubscription()) || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64u(key) });
+  return (await reg.pushManager.getSubscription()) || reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64u(key) });
+}
+const pushWhy = (why) => { const L = t(); return why === 'ios' ? L.pushIOS : why === 'denied' ? L.pushDenied : L.pushNo; };
+async function pushOn() {
+  const sub = await pushSubscribe();
+  if (typeof sub === 'string') { pushNote(pushWhy(sub)); return false; }
+  const L = t();
   const r = await fetch(PUSH_URL, { method: 'POST', credentials: 'omit', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ action: 'subscribe', sub: sub.toJSON(), topics: ['skies'], lang: S.lang }) });
   if (!r.ok) throw new Error('subscribe ' + r.status);
@@ -1772,6 +1784,32 @@ async function pushInit() {
     finally { box.disabled = false; }
   });
 }
+/* ---------- alert when a chosen aircraft reaches Israel's coastline ---------- */
+// The aircraft this phone asked about are kept here only to show the button as on; the server decides and sends.
+const coastList = () => store.get('coast', '').split(',').filter(Boolean);
+const coastSet = (l) => store.set('coast', l.join(','));
+async function coastToggle(a) {
+  const L = t(), on = coastList().includes(a.hex);
+  S.coastMsg = { hex: a.hex, text: L.coastWait }; render();
+  try {
+    if (on) {
+      const sub = await pushSub().catch(() => null);
+      if (sub) await fetch(PUSH_URL, { method: 'POST', credentials: 'omit', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'unwatch', endpoint: sub.endpoint, hex: a.hex }) });
+      coastSet(coastList().filter((x) => x !== a.hex)); S.coastMsg = { hex: a.hex, text: L.coastOffDone };
+    } else {
+      const sub = await pushSubscribe();
+      if (typeof sub === 'string') { S.coastMsg = { hex: a.hex, text: pushWhy(sub) }; return; }
+      const r = await fetch(PUSH_URL, { method: 'POST', credentials: 'omit', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'watch', sub: sub.toJSON(), hex: a.hex, flight: callsign(a) || a.reg || '', lang: S.lang }) });
+      if (!r.ok) throw new Error('watch ' + r.status);
+      const j = await r.json();
+      if (j.state === 'watching') { coastSet([...coastList().filter((x) => x !== a.hex), a.hex]); S.coastMsg = { hex: a.hex, text: L.coastOnDone }; track('coast:on'); }
+      else S.coastMsg = { hex: a.hex, text: j.state === 'over_land' ? L.coastOverLand : L.coastUnknown };
+    }
+  } catch { S.coastMsg = { hex: a.hex, text: L.pushFail }; }
+  finally { render(); }
+}
+
 function closeLayers() { $('#layers').hidden = true; $('#btn-layers').setAttribute('aria-expanded', 'false'); }
 
 function wire() {
